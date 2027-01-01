@@ -1,0 +1,294 @@
+name: Optimization Benchmark (OCI)
+
+# This file is allowed by the organization runner group on refs/heads/main only.
+# Do not add pull_request, pull_request_target, push, or schedule triggers.
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: "Reviewed branch in Future-Atlas/tabi-planner (not a fork)"
+        required: true
+        default: develop
+        type: string
+      expected_sha:
+        description: "Full 40-character commit SHA at the target branch head"
+        required: true
+        type: string
+      reviewed_code:
+        description: "I reviewed this commit and trust its code and dependencies to execute on OCI"
+        required: true
+        default: false
+        type: boolean
+      mode:
+        description: "Graph only, or license-reviewed non-commercial Gurobi evaluation"
+        required: true
+        default: graph-only
+        type: choice
+        options:
+          - graph-only
+          - gurobi-evaluation
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optimization-benchmark-oci
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'Future-Atlas/tabi-planner' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      candidate_sha: ${{ steps.validate.outputs.candidate_sha }}
+    steps:
+      - name: Validate reviewed same-repository branch and commit
+        id: validate
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          REVIEWED_CODE: ${{ inputs.reviewed_code }}
+          BENCHMARK_MODE: ${{ inputs.mode }}
+          LICENSE_REVIEWED: ${{ vars.BENCHMARK_GUROBI_LICENSE_REVIEWED }}
+        run: |
+          set -euo pipefail
+          if [[ "$REVIEWED_CODE" != true ]]; then
+            echo "::error::Review and trust the candidate code before using OCI."
+            exit 1
+          fi
+          case "$BENCHMARK_MODE" in
+            graph-only) ;;
+            gurobi-evaluation)
+              if [[ "$LICENSE_REVIEWED" != 1 ]]; then
+                echo "::error::Gurobi is disabled until the owner verifies applicable license terms."
+                exit 1
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
+          git check-ref-format "refs/heads/$TARGET_BRANCH"
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Enter the full lowercase commit SHA."
+            exit 1
+          fi
+          resolved=$(git ls-remote --exit-code --refs --heads \
+            https://github.com/Future-Atlas/tabi-planner.git "refs/heads/$TARGET_BRANCH")
+          if [[ "$resolved" != "$EXPECTED_SHA"$'\t'"refs/heads/$TARGET_BRANCH" ]]; then
+            echo "::error::The reviewed SHA is not the current head of that repository branch."
+            exit 1
+          fi
+          printf 'candidate_sha=%s\n' "$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
+
+  benchmark:
+    needs: validate
+    if: github.repository == 'Future-Atlas/tabi-planner' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on:
+      group: tabi-planner-benchmark
+      labels: [self-hosted, linux, x64]
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA: ${{ needs.validate.outputs.candidate_sha }}
+      BENCHMARK_MODE: ${{ inputs.mode }}
+    steps:
+      - name: Prepare isolated per-run directories
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          command -v python3
+          test -x /usr/bin/time
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            exit 1
+          fi
+          job_dir=$(mktemp -d "$RUNNER_TEMP/tabi-benchmark.XXXXXXXX")
+          mkdir "$job_dir/results"
+          printf 'job_dir=%s\n' "$job_dir" >> "$GITHUB_OUTPUT"
+          # The runner is dedicated to this workflow. Remove the previous checkout.
+          rm -rf -- "$GITHUB_WORKSPACE/candidate"
+
+      - name: Check out only the verified commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Future-Atlas/tabi-planner
+          ref: ${{ needs.validate.outputs.candidate_sha }}
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 1
+          clean: true
+
+      - name: Install locked dependencies without sudo
+        shell: bash
+        working-directory: candidate/backend
+        env:
+          JOB_DIR: ${{ steps.prepare.outputs.job_dir }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          export UV_CACHE_DIR="$JOB_DIR/uv-cache"
+          export UV_PYTHON_INSTALL_DIR="$JOB_DIR/python"
+          export UV_PROJECT_ENVIRONMENT="$JOB_DIR/venv"
+          python3 -m venv "$JOB_DIR/tools"
+          "$JOB_DIR/tools/bin/python" -m pip install --disable-pip-version-check uv==0.13.12
+          "$JOB_DIR/tools/bin/uv" sync --locked --python 3.12
+          if [[ "$BENCHMARK_MODE" == gurobi-evaluation ]]; then
+            # Only the packaged, size-limited development/evaluation license.
+            # Never provide academic, production, or paid license credentials here.
+            "$JOB_DIR/tools/bin/uv" pip install --python "$JOB_DIR/venv/bin/python" \
+              --no-deps gurobipy==14.0.0
+          fi
+          {
+            printf 'commit=%s\nmode=%s\n' "$CANDIDATE_SHA" "$BENCHMARK_MODE"
+            printf 'logical_cpus=%s\n' "$(nproc)"
+            printf 'architecture=%s\n' "$(uname -m)"
+            "$JOB_DIR/venv/bin/python" --version
+            "$JOB_DIR/tools/bin/uv" --version
+            if [[ "$BENCHMARK_MODE" == gurobi-evaluation ]]; then
+              "$JOB_DIR/venv/bin/python" -c 'import importlib.metadata; print("gurobipy=" + importlib.metadata.version("gurobipy"))'
+            fi
+          } > "$JOB_DIR/results/environment.txt"
+
+      - name: Measure three repetitions using synthetic fixtures
+        shell: bash
+        working-directory: candidate/backend
+        env:
+          JOB_DIR: ${{ steps.prepare.outputs.job_dir }}
+          PYTHONHASHSEED: "0"
+        run: |
+          set -euo pipefail
+          umask 077
+          for repetition in 1 2 3; do
+            export BENCHMARK_RESULT="$JOB_DIR/results/run-$repetition.json"
+            # Keep structured JSON separate from solver log output.
+            /usr/bin/time -f 'elapsed_seconds=%e\nmax_rss_kib=%M\nexit_code=%x' \
+              -o "$JOB_DIR/results/time-$repetition.txt" \
+              timeout --kill-after=10s 180s "$JOB_DIR/venv/bin/python" - <<'PY'
+          import json
+          import os
+          from dataclasses import asdict
+          from time import monotonic
+
+          from scripts.optimization_benchmark import benchmark, fixture
+          from app.services.optimization.time_cell import build_network
+
+          mode = os.environ["BENCHMARK_MODE"]
+          if mode == "gurobi-evaluation":
+              samples = [asdict(sample) for sample in benchmark()]
+          elif mode == "graph-only":
+              samples = []
+              for travel_mode in ("static", "scheduled"):
+                  for size in (1, 5, 20, 40):
+                      day = fixture(size, travel_mode)
+                      start = monotonic()
+                      network = build_network(day, deadline=start + 5)
+                      elapsed = (monotonic() - start) * 1000
+                      if not network.arcs:
+                          raise AssertionError("Synthetic graph unexpectedly has no path")
+                      samples.append({
+                          "name": f"{travel_mode}-{size}",
+                          "mode": travel_mode,
+                          "activities": len(day.activities),
+                          "arcs": len(network.arcs),
+                          "graph_ms": elapsed,
+                      })
+          else:
+              raise ValueError("Unknown benchmark mode")
+          payload = {
+              "synthetic": True,
+              "benchmark_mode": mode,
+              "commit": os.environ["CANDIDATE_SHA"],
+              "samples": samples,
+          }
+          with open(os.environ["BENCHMARK_RESULT"], "w", encoding="utf-8") as output:
+              json.dump(payload, output, indent=2, allow_nan=False)
+              output.write("\n")
+          PY
+          done
+
+      - name: Summarize benchmark measurements
+        shell: bash
+        env:
+          JOB_DIR: ${{ steps.prepare.outputs.job_dir }}
+        run: |
+          set -euo pipefail
+          "$JOB_DIR/venv/bin/python" - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from statistics import median
+
+          results = Path(os.environ["JOB_DIR"]) / "results"
+          runs = [json.loads((results / f"run-{n}.json").read_text()) for n in (1, 2, 3)]
+          rows = []
+          names = [sample["name"] for sample in runs[0]["samples"]]
+          if not names or len(names) != len(set(names)):
+              raise ValueError("Missing or duplicate sample names")
+          for run in runs:
+              if [sample["name"] for sample in run["samples"]] != names:
+                  raise ValueError("Different fixture sets across repetitions")
+          for index, name in enumerate(names):
+              samples = [run["samples"][index] for run in runs]
+              row = {
+                  "name": name,
+                  "graph_ms_median": median(s["graph_ms"] for s in samples),
+              }
+              for key in ("solve_ms", "objective", "gap"):
+                  values = [s.get(key) for s in samples]
+                  if all(value is not None for value in values):
+                      row[f"{key}_median"] = median(values)
+              row["statuses"] = [s.get("status") for s in samples]
+              rows.append(row)
+          summary = {
+              "commit": os.environ["CANDIDATE_SHA"],
+              "mode": os.environ["BENCHMARK_MODE"],
+              "repetitions": 3,
+              "samples": rows,
+          }
+          (results / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+          lines = [
+              "## OCI synthetic benchmark",
+              "",
+              f"Commit: {summary['commit']}",
+              f"Mode: {summary['mode']}",
+              "",
+              "| Fixture | Graph median (ms) | Solve median (ms) | Objective | Gap |",
+              "| --- | ---: | ---: | ---: | ---: |",
+          ]
+          def fmt(value):
+              return "-" if value is None else f"{value:.6g}"
+          for row in rows:
+              lines.append("| " + " | ".join([
+                  row["name"].replace("|", "&#124;"),
+                  fmt(row["graph_ms_median"]),
+                  fmt(row.get("solve_ms_median")),
+                  fmt(row.get("objective_median")),
+                  fmt(row.get("gap_median")),
+              ]) + " |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload synthetic benchmark artifacts
+        if: always() && steps.prepare.outputs.job_dir != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: optimization-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.prepare.outputs.job_dir }}/results/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Clean per-run files
+        if: always() && steps.prepare.outputs.job_dir != ''
+        shell: bash
+        env:
+          JOB_DIR: ${{ steps.prepare.outputs.job_dir }}
+        run: |
+          set -euo pipefail
+          case "$JOB_DIR" in
+            "$RUNNER_TEMP"/tabi-benchmark.*) rm -rf -- "$JOB_DIR" ;;
+            *) exit 1 ;;
+          esac
+          rm -rf -- "$GITHUB_WORKSPACE/candidate"
